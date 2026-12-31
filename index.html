@@ -997,7 +997,12 @@ h1 {
     padding: 17px;
   }
 }
-  </style>
+  #stockDialog { width:min(92vw, 400px); padding:22px; border:0; border-radius:18px; color:inherit; }
+#stockDialog::backdrop { background:rgba(10,27,43,.55); }
+#stockForm { display:grid; gap:14px; overflow-wrap:anywhere; }
+#stockForm h3 { margin:0; }
+#stockForm output { font-weight:700; }
+</style>
 </head>
 
 <body>
@@ -1082,8 +1087,8 @@ h1 {
           </div>
 
           <div>
-            <label>Quantity</label>
-            <input id="quantity" type="number" min="1" value="1" />
+            <label for="quantity" id="quantityLabel">New stock received</label>
+            <input id="quantity" type="number" inputmode="numeric" min="0" required />
           </div>
 
           <div>
@@ -1197,6 +1202,22 @@ h1 {
     </div>
   </div>
 	
+  <dialog id="stockDialog" aria-labelledby="stockTitle">
+    <form id="stockForm" autocomplete="off">
+      <h3 id="stockTitle">Update stock</h3>
+      <div id="stockReference"></div>
+      <label>Current remaining stock (required)
+        <input name="remaining" type="number" min="0" step="1" inputmode="numeric" required autofocus placeholder="Count before this delivery">
+      </label>
+      <label>New stock received
+        <input name="received" type="number" min="0" step="1" inputmode="numeric" required value="0">
+      </label>
+      <output aria-live="polite"></output>
+      <button class="primary-btn" type="submit">Save</button>
+      <button type="button" id="cancelStock">Cancel</button>
+    </form>
+  </dialog>
+
   <script src="https://unpkg.com/html5-qrcode" type="text/javascript"></script>
 	
   <script type="module">
@@ -1685,7 +1706,7 @@ function getKnownItemNameForBarcode(searchKeys) {
       <div class="item-meta-main">
         <span class="item-location-highlight ${getLocationClass(item.section)}">${escapeHtml(item.section)}</span>
         <span class="meta-dot">Exp: ${escapeHtml(item.expiryText || formatDate(item.expiryDate))}</span>
-        <span class="meta-dot">Qty ${item.quantity || 1}</span>
+        <span class="meta-dot">Qty ${item.quantity ?? 1}</span>
       </div>
 
       <div class="item-extra">
@@ -1730,7 +1751,9 @@ ${item.notes ? `<br>Notes: ${escapeHtml(item.notes)}` : ""}
       barcodeInput.value = item.barcode || "";
       expiryDateInput.value = item.expiryText || item.expiryDate || "";
       sectionSelect.value = item.section || "Triage room";
-      quantityInput.value = item.quantity || 1;
+      resumeScan = false;
+      document.getElementById("quantityLabel").textContent = "Quantity";
+      quantityInput.value = item.quantity ?? 1;
       notesInput.value = item.notes || "";
 
       saveBtn.textContent = "Update item";
@@ -1850,7 +1873,7 @@ function renderFullList() {
       <div class="item-meta-main">
         <span class="item-location-highlight ${getLocationClass(item.section)}">${escapeHtml(item.section)}</span>
         <span class="meta-dot">Exp: ${escapeHtml(item.expiryText || formatDate(item.expiryDate))}</span>
-        <span class="meta-dot">Qty ${item.quantity || 1}</span>
+        <span class="meta-dot">Qty ${item.quantity ?? 1}</span>
       </div>
 
       <div class="item-extra">
@@ -1904,13 +1927,17 @@ function closeListView() {
   }
 }
 
-    function clearForm() {
+let resumeScan = false;
+
+function clearForm() {
+  resumeScan = false;
+  document.getElementById("quantityLabel").textContent = "New stock received";
   editingId = null;
   itemNameInput.value = "";
   barcodeInput.value = "";
   expiryDateInput.value = "";
   sectionSelect.value = getSavedSection();
-  quantityInput.value = 1;
+  quantityInput.value = "";
   notesInput.value = "";
 
   manualInitialsInput.value =
@@ -1966,8 +1993,8 @@ function openAddForm() {
       const button = document.createElement("button");
       button.type = "button";
       button.innerHTML = `
-        +1 to ${escapeHtml(item.section || "No location")} · Exp ${escapeHtml(item.expiryText || formatDate(item.expiryDate))}
-        <small>Qty ${item.quantity || 1}${item.lot ? ` · Lot ${escapeHtml(item.lot)}` : ""}</small>
+        ${escapeHtml(item.section || "No location")} · Exp ${escapeHtml(item.expiryText || formatDate(item.expiryDate))}
+        <small>Qty ${item.quantity ?? 1}${item.lot ? ` · Lot ${escapeHtml(item.lot)}` : ""}</small>
       `;
 
       button.onclick = () => {
@@ -2027,7 +2054,71 @@ function openAddForm() {
   });
 }
 
-async function autofillFromBarcode(barcodeValue) {
+function reconcileStock(item, received, fromCamera, initials, changes = null) {
+  const dialog = document.getElementById("stockDialog");
+  const form = document.getElementById("stockForm");
+  const {remaining, received: incoming} = form.elements;
+  const save = form.querySelector('[type="submit"]');
+  const cancel = document.getElementById("cancelStock");
+  form.reset();
+  incoming.value = received;
+  document.getElementById("stockReference").textContent = [
+    item.itemName, item.section, item.expiryText || formatDate(item.expiryDate),
+    item.lot && `Lot ${item.lot}`, `Previously recorded: ${item.quantity ?? 1}`
+  ].filter(Boolean).join(" · ");
+  save.textContent = fromCamera ? "Save & scan next" : "Save stock";
+
+  function preview() {
+    const total = remaining.valueAsNumber + incoming.valueAsNumber;
+    const valid = remaining.validity.valid && incoming.validity.valid && Number.isSafeInteger(total);
+    form.querySelector("output").textContent = "Updated total: " + (valid ? total : "—");
+    save.disabled = !valid;
+    return valid ? total : null;
+  }
+  form.oninput = preview;
+  preview();
+  cancel.onclick = () => dialog.close("cancel");
+  dialog.returnValue = "";
+  dialog.onclose = () => {
+    if (!changes && dialog.returnValue !== "saved") clearForm();
+  };
+  dialog.oncancel = event => {
+    if (cancel.disabled) event.preventDefault();
+  };
+  form.onsubmit = async event => {
+    event.preventDefault();
+    if (cancel.disabled) return;
+    const quantity = preview();
+    if (quantity === null) return;
+    save.disabled = cancel.disabled = remaining.readOnly = incoming.readOnly = true;
+    try {
+      await updateDoc(doc(db, "expiryItems", item.id), {
+        ...changes, quantity,
+        lastScannedBy: initials || item.lastScannedBy || item.addedBy || "Manual",
+        updatedAt: serverTimestamp()
+      });
+    } catch (error) {
+      alert("Stock could not be saved. " + error.message);
+      return;
+    } finally {
+      cancel.disabled = remaining.readOnly = incoming.readOnly = false;
+      preview();
+    }
+    dialog.close("saved");
+    localStorage.setItem(LAST_SECTION_KEY, item.section || getSavedSection());
+    clearForm();
+    showFormHint(`${item.itemName} quantity updated to ${quantity}.`);
+    if (fromCamera) startScanner();
+  };
+  dialog.showModal();
+}
+
+async function autofillFromBarcode(barcodeValue, fromCamera = false) {
+  if (fromCamera) clearForm();
+  resumeScan = fromCamera;
+  editingId = null;
+  document.getElementById("quantityLabel").textContent = "New stock received";
+  saveBtn.textContent = fromCamera ? "Save & scan next" : "Save item";
   const parsedBarcode = parseBarcodeData(barcodeValue);
   const searchKeys = getBarcodeSearchKeys(parsedBarcode);
 
@@ -2044,7 +2135,7 @@ async function autofillFromBarcode(barcodeValue) {
     barcodeInput.value = parsedBarcode.productCode || parsedBarcode.raw;
     expiryDateInput.value = parsedBarcode.expiryText || "";
     itemNameInput.value = parsedBarcode.itemName || knownItemName || "";
-    quantityInput.value = 1;
+    quantityInput.value = "";
 
     const noteParts = [];
 
@@ -2085,34 +2176,15 @@ async function autofillFromBarcode(barcodeValue) {
   }
 
   if (choice.type === "knownBatch") {
-    const selectedItem = choice.item;
-    const newQuantity = Number(selectedItem.quantity || 1) + 1;
-
-    await updateDoc(doc(db, "expiryItems", selectedItem.id), {
-      quantity: newQuantity,
-      lastScannedBy: currentScannerInitials || selectedItem.lastScannedBy || selectedItem.addedBy || "Unknown",
-      updatedAt: serverTimestamp()
-    });
-
-    localStorage.setItem(LAST_SECTION_KEY, selectedItem.section || getSavedSection());
-
-    clearForm();
-
-    showFormHint(`${selectedItem.itemName} quantity updated to ${newQuantity}. Ready for next scan.`);
-    scannerStatus.textContent = `${selectedItem.itemName} quantity updated. Ready for next scan.`;
-
-    setTimeout(() => {
-      startScanner();
-    }, 600);
-
-    return;
+    return reconcileStock(choice.item, 0, fromCamera,
+      fromCamera ? currentScannerInitials : manualInitialsInput.value.trim().toUpperCase());
   }
 
   const existingItem = choice.item || matchingItems[0];
 
   barcodeInput.value = parsedBarcode.productCode || parsedBarcode.raw;
   itemNameInput.value = parsedBarcode.itemName || existingItem.itemName || "";
-  quantityInput.value = 1;
+  quantityInput.value = "";
   editingId = null;
 
   const noteParts = [];
@@ -2276,7 +2348,7 @@ function startHtml5Scanner() {
   barcodeInput.value = decodedText;
   scannerStatus.textContent = `Barcode detected: ${decodedText}`;
 
-  await autofillFromBarcode(decodedText);
+  await autofillFromBarcode(decodedText, true);
 },
     errorMessage => {
       // Ignore scan errors while camera is searching.
@@ -2302,7 +2374,7 @@ async function scanLoop() {
   barcodeInput.value = barcodeValue;
   scannerStatus.textContent = `Barcode detected: ${barcodeValue}`;
 
-  await autofillFromBarcode(barcodeValue);
+  await autofillFromBarcode(barcodeValue, true);
   return;
 }
   } catch (error) {
@@ -2366,7 +2438,7 @@ async function stopScanner() {
 	const expiryDate = normaliseExpiryDate(expiryText);
 	const section = sectionSelect.value;
 	localStorage.setItem(LAST_SECTION_KEY, section);
-	const quantity = Number(quantityInput.value || 1);
+	const quantity = quantityInput.valueAsNumber;
 	const notes = notesInput.value.trim();
   
   const manualInitials = manualInitialsInput.value.trim().toUpperCase();
@@ -2406,28 +2478,16 @@ if (manualInitials) {
   return sameBarcodeBatch || sameNameBatch;
 });
 
-  // If same barcode + same expiry + same section exists, add quantity instead of duplicating.
   if (matchingSameBatch && !editingId) {
-  const newQuantity = Number(matchingSameBatch.quantity || 1) + quantity;
+    return reconcileStock(matchingSameBatch, quantityInput.value || "0", resumeScan,
+      manualInitials || currentScannerInitials, {itemName, notes});
+  }
 
-  await updateDoc(doc(db, "expiryItems", matchingSameBatch.id), {
-    quantity: newQuantity,
-    itemName,
-    barcode,
-    expiryDate,
-    expiryText,
-    section,
-    notes,
-    lastScannedBy: manualInitials || currentScannerInitials || matchingSameBatch.lastScannedBy || matchingSameBatch.addedBy || "Manual",
-    updatedAt: serverTimestamp()
-  });
-
-  localStorage.setItem(LAST_SECTION_KEY, section);
-
-  clearForm();
-  showFormHint("Same item and same expiry found. Quantity updated.");
-  return;
-}
+  if (!Number.isSafeInteger(quantity) || quantity < (editingId ? 0 : 1)) {
+    alert(editingId ? "Enter a whole quantity of zero or more." : "Enter at least one unit of new stock.");
+    quantityInput.focus();
+    return;
+  }
 
   const data = {
   itemName,
@@ -2458,7 +2518,9 @@ if (manualInitials) {
   });
 }
 
+  const scanNext = resumeScan;
   clearForm();
+  if (scanNext) startScanner();
 }
 
     let unsubscribeItems = null;
@@ -2629,7 +2691,7 @@ listSearchInput.addEventListener("input", () => {
 	barcodeInput.addEventListener("change", () => {
   const barcodeValue = barcodeInput.value.trim();
 
-  if (!barcodeValue) return;
+  if (!barcodeValue || editingId) return;
 
   autofillFromBarcode(barcodeValue);
 });
